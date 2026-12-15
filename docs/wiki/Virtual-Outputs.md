@@ -10,9 +10,9 @@ They’re useful for:
 - “headless” remote sessions and general screen sharing
 
 > [!NOTE]
-> Virtual outputs currently expose SDR only. niri-spicy's HDR signalling is tied to physical DRM
-> connectors, and screen-capture paths tone-map HDR content to SDR; creating a virtual output does
-> not enable an HDR stream.
+> Virtual outputs default to SDR. Configure `hdr` on a virtual output to expose HDR to games and
+> enable HDR PipeWire capture. HDR PipeWire output is negotiated only when the capture client
+> requests the 10-bit PQ/BT.2020 format; screenshots and wlroots screencopy remain SDR.
 
 ## Creating virtual outputs
 
@@ -89,6 +89,26 @@ output "sunshine" {
     position x=1920 y=0
 }
 ```
+
+For Steam Remote Play to a 4K HDR display, configure an HDR virtual output. If you know the TV's
+peak brightness, set it; otherwise omit it and niri uses a conservative 500-nit fallback:
+
+```kdl
+output "steam-hdr" {
+    create-virtual
+    mode "3840x2160@60.000"
+    hdr mode="on" {
+        reference-luminance 203
+        // Optional: set this to the TV's actual peak brightness.
+        // peak-luminance 1000
+    }
+}
+```
+
+HDR PipeWire capture requires Steam Beta on the Linux host and an HDR-capable playback client.
+Valve's Android Steam Link beta requires Android 15 or newer. When the PipeWire consumer negotiates
+HDR, niri renders the stream in PQ/BT.2020 using the configured luminance values; when it negotiates
+the regular 8-bit format, the stream remains SDR.
 
 ## Using with Sunshine
 

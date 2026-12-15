@@ -227,7 +227,8 @@ impl<S: ErrorSpan> knuffel::DecodeScalar<S> for TearingMode {
 /// Presence of the `hdr` node enables HDR signalling on the output: niri will request a 10-bit (or
 /// wider) scanout buffer, set the connector `Colorspace` to BT.2020 RGB, and attach an
 /// `HDR_OUTPUT_METADATA` infoframe advertising the PQ (SMPTE ST 2084) transfer function. This is
-/// only acted upon for outputs whose driver exposes the corresponding DRM connector properties.
+/// acted upon for physical outputs whose driver exposes the corresponding DRM connector
+/// properties, and for virtual outputs when the capture consumer negotiates HDR.
 #[derive(knuffel::Decode, Debug, Clone, PartialEq, Default)]
 pub struct Hdr {
     /// When HDR engages on this output.

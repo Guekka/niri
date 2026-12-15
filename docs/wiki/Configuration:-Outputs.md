@@ -425,8 +425,9 @@ specifications. The value is used to tone map content brighter than the display,
 `HDR_OUTPUT_METADATA` sent to the display (max luminance and MaxCLL), and in the luminances
 advertised to applications. Setting it on a display with correct EDID data only replaces that data.
 
-Screenshots and screencasts of HDR outputs are rendered in SDR; HDR application content appears
-washed out in them.
+Screenshots and wlroots screencopy captures of HDR outputs are rendered in SDR. PipeWire screencasts
+remain SDR unless the consumer negotiates the HDR 10-bit format; configured HDR virtual outputs can
+therefore provide PQ/BT.2020 PipeWire streams without changing the existing SDR capture behavior.
 
 ```kdl
 // Enable HDR on the internal display.

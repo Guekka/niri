@@ -971,10 +971,22 @@ pub fn set_sdr_capture_blend<R: CaptureBlend + ?Sized>(renderer: &mut R, referen
     renderer.set_sdr_capture_blend(reference_luminance);
 }
 
+/// Configures the renderer for a PipeWire capture buffer in PQ/BT.2020.
+pub fn set_hdr_capture_blend<R: CaptureBlend + ?Sized>(
+    renderer: &mut R,
+    reference_luminance: f64,
+    peak_luminance: f64,
+) {
+    renderer.set_hdr_capture_blend(reference_luminance, peak_luminance);
+}
+
 /// Configuring a renderer for rendering into SDR capture buffers.
 pub trait CaptureBlend {
     /// See [`set_sdr_capture_blend`].
     fn set_sdr_capture_blend(&mut self, reference_luminance: f64);
+
+    /// See [`set_hdr_capture_blend`].
+    fn set_hdr_capture_blend(&mut self, reference_luminance: f64, peak_luminance: f64);
 }
 
 impl CaptureBlend for GlesRenderer {
@@ -982,6 +994,10 @@ impl CaptureBlend for GlesRenderer {
         FrameBlendState::set_sdr_capture(self, reference_luminance);
         self.set_default_tex_program_override(None);
         self.set_solid_color_transform(None);
+    }
+
+    fn set_hdr_capture_blend(&mut self, reference_luminance: f64, peak_luminance: f64) {
+        set_frame_blend(self, Some((reference_luminance, peak_luminance)));
     }
 }
 
@@ -994,6 +1010,10 @@ impl CaptureBlend for VulkanRenderer {
             .set_sdr_capture_values(reference_luminance);
         self.set_default_color_params(None);
         self.set_solid_color_transform(None);
+    }
+
+    fn set_hdr_capture_blend(&mut self, reference_luminance: f64, peak_luminance: f64) {
+        set_frame_blend_vulkan(self, Some((reference_luminance, peak_luminance)));
     }
 }
 
@@ -1014,6 +1034,10 @@ impl CaptureBlend for TtyRenderer<'_> {
                 vk.set_solid_color_transform(None);
             }
         }
+    }
+
+    fn set_hdr_capture_blend(&mut self, reference_luminance: f64, peak_luminance: f64) {
+        set_frame_blend_tty(self, Some((reference_luminance, peak_luminance)));
     }
 }
 

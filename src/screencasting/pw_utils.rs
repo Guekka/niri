@@ -53,11 +53,11 @@ use zbus::object_server::SignalEmitter;
 
 use crate::dbus::mutter_screen_cast::{self, CursorMode};
 use crate::niri::{CastTarget, State};
-use crate::render_helpers::blend::set_sdr_capture_blend;
+use crate::render_helpers::blend::{set_hdr_capture_blend, set_sdr_capture_blend};
 use crate::render_helpers::renderer::NiriCaptureRenderer;
 use crate::render_helpers::{
     clear_dmabuf, encompassing_geo, render_and_download, render_and_download_with_damage,
-    render_to_dmabuf,
+    render_to_dmabuf, render_to_dmabuf_hdr,
 };
 use crate::screencasting::CastRenderElement;
 use crate::utils::{get_monotonic_time, CastSessionId, CastStreamId};
@@ -105,6 +105,8 @@ pub struct Cast {
     pub dynamic_target: bool,
     formats: FormatSet,
     offer_alpha: bool,
+    /// HDR capture metadata is available only for configured HDR output streams.
+    hdr_capture: Option<(f64, f64)>,
     cursor_mode: CursorMode,
     last_frame_time: Duration,
     last_frame_interval: Duration,
@@ -150,11 +152,13 @@ enum CastState {
     ConfirmationPending {
         size: Size<u32, Physical>,
         alpha: bool,
+        hdr: bool,
         dma_negotiation: Option<DmaNegotiation>,
     },
     Ready {
         size: Size<u32, Physical>,
         alpha: bool,
+        hdr: bool,
         dma_negotiation: Option<DmaNegotiation>,
         // Lazily-initialized to keep the initialization to a single place.
         damage_tracker: Option<OutputDamageTracker>,
@@ -227,6 +231,7 @@ fn make_video_params(
     modifiers: &[Modifier],
     size: Size<u32, Physical>,
     refresh: u32,
+    hdr: bool,
 ) -> pod::Object {
     let mut properties = vec![
         pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
@@ -262,6 +267,33 @@ fn make_video_params(
         pod::property!(FormatProperties::VideoFormat, Id, format),
     ];
 
+    if hdr {
+        // HDR PipeWire streams use full-range RGB with PQ transfer and BT.2020 primaries. The
+        // 10-bit packed RGB format is offered only for configured HDR output captures.
+        properties.extend([
+            pod::property!(
+                FormatProperties::VideoColorRange,
+                Id,
+                SpaId(SPA_VIDEO_COLOR_RANGE_0_255)
+            ),
+            pod::property!(
+                FormatProperties::VideoColorMatrix,
+                Id,
+                SpaId(SPA_VIDEO_COLOR_MATRIX_RGB)
+            ),
+            pod::property!(
+                FormatProperties::VideoTransferFunction,
+                Id,
+                SpaId(SPA_VIDEO_TRANSFER_SMPTE2084)
+            ),
+            pod::property!(
+                FormatProperties::VideoColorPrimaries,
+                Id,
+                SpaId(SPA_VIDEO_COLOR_PRIMARIES_BT2020)
+            ),
+        ]);
+    }
+
     if !modifiers.is_empty() {
         let dont_fixate = if modifiers.len() > 1 {
             PropertyFlags::DONT_FIXATE
@@ -296,11 +328,22 @@ fn make_video_params(
     }
 }
 
+/// A raw SPA enum value used for the colorimetry IDs not wrapped by libspa.
+#[derive(Clone, Copy)]
+struct SpaId(u32);
+
+impl SpaId {
+    fn as_raw(&self) -> u32 {
+        self.0
+    }
+}
+
 fn make_initial_video_params(
     possible_modifiers: &FormatSet,
     size: Size<u32, Physical>,
     refresh: u32,
     alpha: bool,
+    hdr_capture: bool,
 ) -> Vec<pod::Object> {
     let mut rv = Vec::new();
 
@@ -325,9 +368,9 @@ fn make_initial_video_params(
         trace!("offering: {modifiers:?}");
 
         if !modifiers.is_empty() {
-            rv.push(make_video_params(format, &modifiers, size, refresh));
+            rv.push(make_video_params(format, &modifiers, size, refresh, false));
         }
-        rv.push(make_video_params(format, &[], size, refresh));
+        rv.push(make_video_params(format, &[], size, refresh, false));
     };
 
     if alpha {
@@ -335,12 +378,45 @@ fn make_initial_video_params(
     }
     push_alpha(false);
 
+    if hdr_capture && !alpha {
+        let format = VideoFormat::BGRx_102LE;
+        let fourcc = Fourcc::Xrgb2101010;
+        let modifiers: Vec<_> = possible_modifiers
+            .iter()
+            .filter_map(|f| (f.code == fourcc).then_some(f.modifier))
+            .collect();
+
+        trace!("offering HDR capture format with modifiers: {modifiers:?}");
+
+        if !modifiers.is_empty() {
+            rv.push(make_video_params(format, &modifiers, size, refresh, true));
+        }
+        rv.push(make_video_params(format, &[], size, refresh, true));
+    }
+
     rv
 }
 
+fn video_format_to_fourcc(format: VideoFormat) -> Option<(Fourcc, bool)> {
+    match format {
+        VideoFormat::BGRx => Some((Fourcc::Xrgb8888, false)),
+        VideoFormat::BGRA => Some((Fourcc::Argb8888, true)),
+        VideoFormat::BGRx_102LE => Some((Fourcc::Xrgb2101010, false)),
+        _ => None,
+    }
+}
+
+fn is_hdr_video_info(format: VideoInfoRaw) -> bool {
+    format.format() == VideoFormat::BGRx_102LE
+        && format.color_range() == SPA_VIDEO_COLOR_RANGE_0_255 as u32
+        && format.color_matrix() == SPA_VIDEO_COLOR_MATRIX_RGB as u32
+        && format.transfer_function() == SPA_VIDEO_TRANSFER_SMPTE2084 as u32
+        && format.color_primaries() == SPA_VIDEO_COLOR_PRIMARIES_BT2020 as u32
+}
+
 macro_rules! make_params {
-    ($params:ident, $formats:expr, $size:expr, $refresh:expr, $alpha:expr) => {
-        let $params = make_initial_video_params($formats, $size, $refresh, $alpha);
+    ($params:ident, $formats:expr, $size:expr, $refresh:expr, $alpha:expr, $hdr_capture:expr) => {
+        let $params = make_initial_video_params($formats, $size, $refresh, $alpha, $hdr_capture);
         let mut bufs = [const { Vec::new() }; 4]; // Maximum possible params len.
         let mut $params: Vec<_> = $params
             .into_iter()
@@ -409,6 +485,7 @@ impl PipeWire {
         size: Size<i32, Physical>,
         refresh: u32,
         alpha: bool,
+        hdr_capture: Option<(f64, f64)>,
         mut cursor_mode: CursorMode,
         signal_ctx: SignalEmitter<'static>,
     ) -> anyhow::Result<Cast> {
@@ -565,12 +642,14 @@ impl PipeWire {
                             return;
                         }
 
-                        let format_has_alpha = format.format() == VideoFormat::BGRA;
-                        let fourcc = if format_has_alpha {
-                            Fourcc::Argb8888
-                        } else {
-                            Fourcc::Xrgb8888
+                        let Some((fourcc, format_has_alpha)) =
+                            video_format_to_fourcc(format.format())
+                        else {
+                            warn!("unsupported PipeWire video format: {:?}", format.format());
+                            stop_cast();
+                            return;
                         };
+                        let hdr_stream = hdr_capture.is_some() && is_hdr_video_info(format);
 
                         let max_frame_rate = format.max_framerate();
                         let min_frame_time = Duration::from_micros(
@@ -651,6 +730,7 @@ impl PipeWire {
                                 *state = CastState::ConfirmationPending {
                                     size: format_size,
                                     alpha: format_has_alpha,
+                                    hdr: hdr_stream,
                                     dma_negotiation: Some(DmaNegotiation {
                                         modifier,
                                         plane_count: plane_count as i32,
@@ -662,6 +742,7 @@ impl PipeWire {
                                     &[modifier],
                                     format_size,
                                     inner.refresh,
+                                    hdr_stream,
                                 );
                                 let mut b = Vec::new();
                                 let pod = make_pod(&mut b, o);
@@ -671,7 +752,8 @@ impl PipeWire {
                                     &formats,
                                     format_size,
                                     inner.refresh,
-                                    format_has_alpha
+                                    format_has_alpha,
+                                    hdr_capture.is_some()
                                 );
                                 params.insert(0, pod);
 
@@ -691,19 +773,23 @@ impl PipeWire {
                                 CastState::ConfirmationPending {
                                     size,
                                     alpha,
+                                    hdr,
                                     dma_negotiation: Some(dma_negotiation),
                                 }
                                 | CastState::Ready {
                                     size,
                                     alpha,
+                                    hdr,
                                     dma_negotiation: Some(dma_negotiation),
                                     ..
                                 } if *alpha == format_has_alpha
+                                    && *hdr == hdr_stream
                                     && dma_negotiation.modifier
                                         == Modifier::from(format.modifier()) =>
                                 {
                                     let size = *size;
                                     let alpha = *alpha;
+                                    let hdr = *hdr;
                                     let dma_negotiation = *dma_negotiation;
 
                                     let (damage_tracker, cursor_damage_tracker) =
@@ -723,6 +809,7 @@ impl PipeWire {
                                     *state = CastState::Ready {
                                         size,
                                         alpha,
+                                        hdr,
                                         dma_negotiation: Some(dma_negotiation),
                                         damage_tracker,
                                         cursor_damage_tracker,
@@ -763,6 +850,7 @@ impl PipeWire {
                                     *state = CastState::Ready {
                                         size: format_size,
                                         alpha: format_has_alpha,
+                                        hdr: hdr_stream,
                                         dma_negotiation: Some(DmaNegotiation {
                                             modifier,
                                             plane_count: plane_count as i32,
@@ -811,6 +899,7 @@ impl PipeWire {
                             *state = CastState::Ready {
                                 size: format_size,
                                 alpha: format_has_alpha,
+                                hdr: hdr_stream,
                                 dma_negotiation: None,
                                 damage_tracker: None,
                                 cursor_damage_tracker: None,
@@ -925,7 +1014,14 @@ impl PipeWire {
 
         trace!("starting pw stream with size={pending_size:?}, refresh={refresh:?}");
 
-        make_params!(params, &formats, pending_size, refresh, alpha);
+        make_params!(
+            params,
+            &formats,
+            pending_size,
+            refresh,
+            alpha,
+            hdr_capture.is_some()
+        );
         stream
             .connect(
                 Direction::Output,
@@ -945,6 +1041,7 @@ impl PipeWire {
             dynamic_target: false,
             formats,
             offer_alpha: alpha,
+            hdr_capture,
             cursor_mode,
             last_frame_time: Duration::ZERO,
             last_frame_interval: Duration::ZERO,
@@ -992,7 +1089,8 @@ impl Cast {
             &self.formats,
             new_size,
             inner.refresh,
-            self.offer_alpha
+            self.offer_alpha,
+            self.hdr_capture.is_some()
         );
         self.stream
             .update_params(&mut params)
@@ -1013,7 +1111,14 @@ impl Cast {
         inner.refresh = refresh;
 
         let size = inner.state.expected_format_size();
-        make_params!(params, &self.formats, size, refresh, self.offer_alpha);
+        make_params!(
+            params,
+            &self.formats,
+            size,
+            refresh,
+            self.offer_alpha,
+            self.hdr_capture.is_some()
+        );
         self.stream
             .update_params(&mut params)
             .context("error updating stream params")?;
@@ -1228,12 +1333,14 @@ impl Cast {
             damage_tracker,
             cursor_damage_tracker,
             last_cursor_location,
+            hdr,
             ..
         } = &mut inner.state
         else {
             error!("cast must be in Ready state to render");
             return false;
         };
+        let hdr_stream = *hdr;
         let damage_tracker = damage_tracker
             .get_or_insert_with(|| OutputDamageTracker::new(size, scale, Transform::Normal));
         let cursor_damage_tracker = cursor_damage_tracker.get_or_insert_with(|| {
@@ -1301,6 +1408,7 @@ impl Cast {
         };
         let damage_tracker = damage_tracker.as_mut().unwrap();
         let alpha = *alpha;
+        let hdr_luminances = hdr_stream.then_some(self.hdr_capture).flatten();
 
         unsafe {
             let spa_buffer = (*buffer).buffer;
@@ -1317,20 +1425,34 @@ impl Cast {
             let res = match (*(*spa_buffer).datas).type_ {
                 x if x == DataType::DmaBuf.as_raw() => {
                     let dmabuf = inner_.dmabufs[&fd].clone();
-                    render_to_dmabuf(
-                        renderer,
-                        damage_tracker,
-                        dmabuf,
-                        elements,
-                        states,
-                        reference_luminance,
-                    )
-                    .map(|x| (x, SharingBuf::Dma))
+                    let result = if let Some((hdr_reference, hdr_peak)) = hdr_luminances {
+                        render_to_dmabuf_hdr(
+                            renderer,
+                            damage_tracker,
+                            dmabuf,
+                            elements,
+                            states,
+                            hdr_reference,
+                            hdr_peak,
+                        )
+                    } else {
+                        render_to_dmabuf(
+                            renderer,
+                            damage_tracker,
+                            dmabuf,
+                            elements,
+                            states,
+                            reference_luminance,
+                        )
+                    };
+                    result.map(|x| (x, SharingBuf::Dma))
                 }
                 x if x == DataType::MemFd.as_raw() => {
                     let shmbuf = &inner_.shmbufs[&fd];
 
-                    let fourcc = if alpha {
+                    let fourcc = if hdr_stream {
+                        Fourcc::Xrgb2101010
+                    } else if alpha {
                         Fourcc::Argb8888
                     } else {
                         Fourcc::Xrgb8888
@@ -1344,6 +1466,7 @@ impl Cast {
                         elements,
                         states,
                         reference_luminance,
+                        hdr_luminances,
                     )
                     .map(|()| (SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
                 }
@@ -1444,6 +1567,7 @@ impl CastInner {
         let CastState::Ready {
             size,
             alpha,
+            hdr,
             dma_negotiation,
             ..
         } = self.state
@@ -1456,7 +1580,7 @@ impl CastInner {
             Some(DmaNegotiation { modifier, .. }) => {
                 trace!(
                     "pw stream: add_buffer (dma), size={size:?}, \
-                     alpha={alpha}, modifier={modifier:?}"
+                     alpha={alpha}, hdr={hdr}, modifier={modifier:?}"
                 );
 
                 let Some(gbm) = gbm else {
@@ -1467,7 +1591,9 @@ impl CastInner {
                 unsafe {
                     let spa_buffer = (*buffer).buffer;
 
-                    let fourcc = if alpha {
+                    let fourcc = if hdr {
+                        Fourcc::Xrgb2101010
+                    } else if alpha {
                         Fourcc::Argb8888
                     } else {
                         Fourcc::Xrgb8888
@@ -1938,12 +2064,17 @@ fn render_to_shmbuf<R: NiriCaptureRenderer>(
     elements: &[impl RenderElement<R>],
     states: RenderElementStates,
     reference_luminance: f64,
+    hdr_luminances: Option<(f64, f64)>,
 ) -> anyhow::Result<()>
 where
     R::Error: Send + Sync + 'static,
 {
     let _span = tracy_client::span!();
-    set_sdr_capture_blend(renderer, reference_luminance);
+    if let Some((hdr_reference, hdr_peak)) = hdr_luminances {
+        set_hdr_capture_blend(renderer, hdr_reference, hdr_peak);
+    } else {
+        set_sdr_capture_blend(renderer, reference_luminance);
+    }
     let (size, _scale, _transform) = damage_tracker.mode().try_into().unwrap();
     let expected_size = size.w as usize * size.h as usize * SHM_BYTES_PER_PIXEL;
     ensure!(

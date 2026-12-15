@@ -25,11 +25,12 @@ use crate::utils::{get_monotonic_time, CastSessionId, CastStreamId};
 use crate::window::mapped::{MappedId, WindowCastRenderElements};
 
 mod pw_utils;
+use pw_utils::{Cast, CastSizeChange, CursorData, PipeWire, PwToNiri};
+
 use crate::layout::LayoutElementRenderElement;
 use crate::render_helpers::texture::UniversalTextureRenderElement;
 use crate::ui::minimized_strip::MinimizedStripRenderElement;
 use crate::ui::mru::WindowMruUiRenderElement;
-use pw_utils::{Cast, CastSizeChange, CursorData, PipeWire, PwToNiri};
 
 pub struct Screencasting {
     pub casts: Vec<Cast>,
@@ -374,6 +375,7 @@ impl State {
                 size,
                 refresh,
                 alpha,
+                None,
                 pending.cursor_mode,
                 pending.signal_ctx,
             );
@@ -441,6 +443,13 @@ impl State {
                     }
                 };
 
+                let hdr_capture = match &target {
+                    CastTarget::Output { output, .. } => output
+                        .upgrade()
+                        .and_then(|output| self.niri.output_hdr_capture_luminances(&output)),
+                    CastTarget::Nothing | CastTarget::Window { .. } => None,
+                };
+
                 let gbm = match self.prepare_pw_cast() {
                     Ok(x) => x,
                     Err(err) => {
@@ -459,6 +468,7 @@ impl State {
                     size,
                     refresh,
                     alpha,
+                    hdr_capture,
                     cursor_mode,
                     signal_ctx,
                 );

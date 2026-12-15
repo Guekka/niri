@@ -8,7 +8,7 @@ use niri_config::{Config, OutputName};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::utils::Size;
 
-use super::{IpcOutputMap, OutputId, VirtualOutputMarker};
+use super::{IpcOutputMap, OutputHdrCaps, OutputId, VirtualOutputMarker};
 use crate::frame_clock::FrameClock;
 use crate::niri::Niri;
 use crate::utils::logical_output;
@@ -173,6 +173,13 @@ pub(super) fn create_virtual_output(
     output
         .user_data()
         .insert_if_missing(VirtualOutputMarker::default);
+    // Virtual outputs have no DRM connector/EDID to probe, but can still provide an HDR
+    // rendering target for clients and HDR-capable PipeWire consumers. Luminance defaults are
+    // supplied by `hdr_blend_description()` and may be overridden in the output config.
+    output.user_data().insert_if_missing(|| OutputHdrCaps {
+        supported: true,
+        ..Default::default()
+    });
 
     let output_id = OutputId::next();
     let refresh_interval =

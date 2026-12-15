@@ -60,10 +60,10 @@ macro_rules! with_primary_renderer_any {
 
 /// HDR capabilities of an output, inserted into the [`Output`]'s user data by the backend.
 ///
-/// `supported` requires the DRM connector to expose the `Colorspace` (with BT2020_RGB) and
-/// `HDR_OUTPUT_METADATA` properties, and the sink's EDID to advertise the PQ EOTF. On backends
-/// without HDR support (winit, headless, and virtual outputs) the user data entry is absent, which
-/// reads as unsupported.
+/// On physical TTY outputs, `supported` requires the DRM connector to expose the `Colorspace`
+/// (with BT2020_RGB) and `HDR_OUTPUT_METADATA` properties, and the sink's EDID to advertise the PQ
+/// EOTF. Virtual outputs have synthetic capabilities for HDR clients and PipeWire capture; their
+/// luminance values are provided by the output config or use the conservative fallback.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OutputHdrCaps {
     pub supported: bool,

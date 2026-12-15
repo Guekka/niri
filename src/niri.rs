@@ -2771,8 +2771,9 @@ impl Niri {
         transforms
     }
 
-    /// Returns the HDR config of an output, but only if the output can actually do HDR
-    /// (driver + sink capabilities probed by the backend), together with those capabilities.
+    /// Returns the HDR config of an output, but only if the backend marks it HDR-capable
+    /// (physical DRM/EDID capabilities or synthetic capabilities for a virtual output), together
+    /// with those capabilities.
     fn output_hdr_config(
         &self,
         output: &Output,
@@ -2848,6 +2849,19 @@ impl Niri {
         desc.luminances
             .map(|(_, _, reference)| reference as f64)
             .unwrap_or(DEFAULT_REFERENCE_LUMINANCE)
+    }
+
+    /// Reference-white and peak luminance for an HDR PipeWire capture of this output.
+    ///
+    /// Unlike `output_blend_description()`, this is available before `mode="auto"` HDR content
+    /// engages, because PipeWire format negotiation happens when the capture starts. When the
+    /// client chooses the HDR PipeWire format, SDR desktop content is encoded into this output
+    /// blend space as well.
+    pub(crate) fn output_hdr_capture_luminances(&self, output: &Output) -> Option<(f64, f64)> {
+        let (hdr, caps) = self.output_hdr_config(output)?;
+        let description = Self::hdr_blend_description(&hdr, caps);
+        let (_, peak_luminance, reference_luminance) = description.luminances?;
+        Some((f64::from(reference_luminance), f64::from(peak_luminance)))
     }
 
     /// The image description we'd prefer a window to use, given the output it is on.

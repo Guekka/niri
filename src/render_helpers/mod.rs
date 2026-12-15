@@ -19,7 +19,7 @@ use solid_color::{SolidColorBuffer, SolidColorRenderElement};
 
 use self::texture::{TextureBuffer, TextureRenderElement, UniversalTextureRenderElement};
 use crate::backend::tty_renderer::TtyOffscreen;
-use crate::render_helpers::blend::set_sdr_capture_blend;
+use crate::render_helpers::blend::{set_hdr_capture_blend, set_sdr_capture_blend};
 use crate::render_helpers::renderer::{
     AsGlesRenderer, AsVulkanRenderer, HasOffscreen, NiriCaptureRenderer, NiriRenderer,
 };
@@ -327,7 +327,7 @@ where
 pub fn render_to_dmabuf<R: NiriCaptureRenderer>(
     renderer: &mut R,
     damage_tracker: &mut OutputDamageTracker,
-    mut dmabuf: Dmabuf,
+    dmabuf: Dmabuf,
     elements: &[impl RenderElement<R>],
     states: RenderElementStates,
     reference_luminance: f64,
@@ -337,6 +337,37 @@ where
 {
     let _span = tracy_client::span!();
     set_sdr_capture_blend(renderer, reference_luminance);
+    render_to_dmabuf_with_blend(renderer, damage_tracker, dmabuf, elements, states)
+}
+
+/// Renders a frame into an HDR PipeWire buffer in the output's PQ/BT.2020 blend space.
+pub fn render_to_dmabuf_hdr<R: NiriCaptureRenderer>(
+    renderer: &mut R,
+    damage_tracker: &mut OutputDamageTracker,
+    dmabuf: Dmabuf,
+    elements: &[impl RenderElement<R>],
+    states: RenderElementStates,
+    reference_luminance: f64,
+    peak_luminance: f64,
+) -> anyhow::Result<SyncPoint>
+where
+    R::Error: Send + Sync + 'static,
+{
+    let _span = tracy_client::span!();
+    set_hdr_capture_blend(renderer, reference_luminance, peak_luminance);
+    render_to_dmabuf_with_blend(renderer, damage_tracker, dmabuf, elements, states)
+}
+
+fn render_to_dmabuf_with_blend<R: NiriCaptureRenderer>(
+    renderer: &mut R,
+    damage_tracker: &mut OutputDamageTracker,
+    mut dmabuf: Dmabuf,
+    elements: &[impl RenderElement<R>],
+    states: RenderElementStates,
+) -> anyhow::Result<SyncPoint>
+where
+    R::Error: Send + Sync + 'static,
+{
     let (size, _scale, _transform) = damage_tracker.mode().try_into().unwrap();
     ensure!(
         dmabuf.width() == size.w as u32 && dmabuf.height() == size.h as u32,
