@@ -108,7 +108,7 @@ use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraintsState};
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::pointer_warp::PointerWarpManager;
-use smithay::wayland::presentation::PresentationState;
+use smithay::wayland::presentation::{PresentationState, Refresh};
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::security_context::SecurityContextState;
 use smithay::wayland::selection::data_device::{set_data_device_selection, DataDeviceState};
@@ -566,6 +566,11 @@ pub enum RedrawState {
     WaitingForEstimatedVBlank(RegistrationToken),
     /// A redraw is queued on top of the above.
     WaitingForEstimatedVBlankAndQueued(RegistrationToken),
+    /// Waiting for a virtual output's refresh timer to fire.
+    WaitingForVirtualVBlank {
+        token: RegistrationToken,
+        redraw_needed: bool,
+    },
 }
 
 pub struct PopupGrabState {
@@ -720,6 +725,12 @@ impl RedrawState {
                     redraw_needed: true,
                 }
             }
+            RedrawState::WaitingForVirtualVBlank { token, .. } => {
+                RedrawState::WaitingForVirtualVBlank {
+                    token,
+                    redraw_needed: true,
+                }
+            }
         }
     }
 }
@@ -790,7 +801,11 @@ impl State {
             || env::var_os("DISPLAY").is_some();
 
         let mut backend = if headless {
-            let headless = Headless::new();
+            let headless = if create_wayland_socket {
+                Headless::new_with_runtime(event_loop.clone())
+            } else {
+                Headless::new()
+            };
             Backend::Headless(headless)
         } else if has_display {
             let winit = Winit::new(config.clone(), event_loop.clone())?;
@@ -814,6 +829,11 @@ impl State {
 
         let mut state = Self { backend, niri };
 
+        state.create_virtual_outputs_from_config();
+        if let Backend::Headless(headless) = &mut state.backend {
+            headless.ensure_default_output(&mut state.niri);
+        }
+
         // Load the xkb_file config option if set by the user.
         state.load_xkb_file();
         // Initialize some IPC server state.
@@ -822,6 +842,57 @@ impl State {
         state.focus_default_monitor();
 
         Ok(state)
+    }
+
+    fn create_virtual_outputs_from_config(&mut self) {
+        let names = {
+            let config = self.niri.config.borrow();
+            config
+                .outputs
+                .0
+                .iter()
+                .filter(|o| o.create_virtual)
+                .map(|o| o.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        if names.is_empty() {
+            return;
+        }
+
+        if matches!(&self.backend, Backend::Winit(_)) {
+            warn!("config requests virtual outputs, but the Winit backend does not support them");
+            return;
+        }
+
+        for name in names {
+            let exists = self.niri.global_space.outputs().any(|o| o.name() == name)
+                || self
+                    .backend
+                    .ipc_outputs()
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|o| o.name == name);
+            if exists {
+                continue;
+            }
+
+            match self.backend.create_virtual_output(
+                &mut self.niri,
+                None,
+                None,
+                None,
+                Some(name.clone()),
+            ) {
+                Ok(created) => {
+                    info!("created virtual output from config: {created}");
+                }
+                Err(err) => {
+                    warn!("error creating virtual output '{name}' from config: {err}");
+                }
+            }
+        }
     }
 
     pub fn refresh_and_flush_clients(&mut self) {
@@ -2094,6 +2165,8 @@ impl State {
     }
 
     pub fn reload_output_config(&mut self) {
+        self.create_virtual_outputs_from_config();
+
         let mut resized_outputs = vec![];
         let mut recolored_outputs = vec![];
 
@@ -3655,6 +3728,7 @@ impl Niri {
             }
             RedrawState::WaitingForEstimatedVBlank(token) => self.event_loop.remove(token),
             RedrawState::WaitingForEstimatedVBlankAndQueued(token) => self.event_loop.remove(token),
+            RedrawState::WaitingForVirtualVBlank { token, .. } => self.event_loop.remove(token),
         }
 
         self.stop_casts_for_target(CastTarget::output(output));
@@ -4770,9 +4844,19 @@ impl Niri {
 
         let is_inhibited = self.is_fdo_idle_inhibited.load(Ordering::SeqCst)
             || self.idle_inhibiting_surfaces.iter().any(|surface| {
-                with_states(surface, |states| {
+                let on_scanout = with_states(surface, |states| {
                     surface_primary_scanout_output(surface, states).is_some()
-                })
+                });
+                if on_scanout {
+                    return true;
+                }
+
+                let mut root = surface.clone();
+                while let Some(parent) = get_parent(&root) {
+                    root = parent;
+                }
+                self.output_for_root(&root)
+                    .is_some_and(crate::backend::VirtualOutputMarker::is_virtual)
             });
         self.idle_notifier_state.set_is_inhibited(is_inhibited);
     }
@@ -5547,6 +5631,99 @@ impl Niri {
         });
     }
 
+    pub fn render_virtual_output(
+        &mut self,
+        output: &Output,
+        target_presentation_time: Duration,
+    ) -> RenderResult {
+        use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+
+        let now = get_monotonic_time();
+
+        let states = RenderElementStates::default();
+        let mut presentation_feedbacks = self.take_presentation_feedbacks(output, &states);
+        presentation_feedbacks.presented::<_, smithay::utils::Monotonic>(
+            now,
+            Refresh::Unknown,
+            0,
+            wp_presentation_feedback::Kind::empty(),
+        );
+
+        let Some(output_state) = self.output_state.get_mut(output) else {
+            error!("missing output state for output {}", output.name());
+            return RenderResult::Skipped;
+        };
+
+        match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
+            RedrawState::Idle => unreachable!(),
+            RedrawState::Queued => (),
+            RedrawState::WaitingForVBlank { .. } => unreachable!(),
+            RedrawState::WaitingForFrameCompletion { .. } => unreachable!(),
+            RedrawState::WaitingForEstimatedVBlank(token)
+            | RedrawState::WaitingForEstimatedVBlankAndQueued(token)
+            | RedrawState::WaitingForVirtualVBlank { token, .. } => {
+                self.event_loop.remove(token);
+            }
+        }
+
+        output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
+        output_state.frame_clock.presented(target_presentation_time);
+
+        if let Some(refresh_interval) = output_state.frame_clock.refresh_interval() {
+            let mut duration = target_presentation_time.saturating_sub(now);
+            if duration.is_zero() {
+                duration = refresh_interval;
+            }
+
+            let output_clone = output.clone();
+            let timer = Timer::from_duration(duration);
+            let token = self
+                .event_loop
+                .insert_source(timer, move |_, _, data| {
+                    data.niri.on_virtual_vblank_timer(output_clone.clone());
+                    TimeoutAction::Drop
+                })
+                .unwrap();
+            output_state.redraw_state = RedrawState::WaitingForVirtualVBlank {
+                token,
+                redraw_needed: false,
+            };
+        }
+
+        RenderResult::Submitted
+    }
+
+    fn on_virtual_vblank_timer(&mut self, output: Output) {
+        let span = tracy_client::span!("Niri::on_virtual_vblank_timer");
+
+        let name = output.name();
+        span.emit_text(&name);
+
+        let Some(output_state) = self.output_state.get_mut(&output) else {
+            error!("missing output state for {name}");
+            return;
+        };
+
+        output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
+
+        let redraw_needed = match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
+            RedrawState::WaitingForVirtualVBlank { redraw_needed, .. } => redraw_needed,
+            state => {
+                error!(
+                    "unexpected redraw state for virtual output {name} \
+                    (should be WaitingForVirtualVBlank): {state:?}"
+                );
+                false
+            }
+        };
+
+        if redraw_needed || output_state.unfinished_animations_remain {
+            self.queue_redraw(&output);
+        } else {
+            self.send_frame_callbacks(&output);
+        }
+    }
+
     pub fn refresh_on_demand_vrr(&mut self, backend: &mut Backend, output: &Output) {
         let _span = tracy_client::span!("Niri::refresh_on_demand_vrr");
 
@@ -5968,14 +6145,21 @@ impl Niri {
 
         let state = self.output_state.get(output).unwrap();
         let sequence = state.frame_callback_sequence;
+        let monitors_active = self.monitors_active;
+
+        // Virtual outputs don't participate in surface-primary-scanout tracking, and screencast
+        // targets need callbacks even while they are off-screen.
+        let ignore_primary_output = Cell::new(false);
 
         let should_send = |surface: &WlSurface, states: &SurfaceData| {
             // Do the standard primary scanout output check. For pointer surfaces it deduplicates
             // the frame callbacks across potentially multiple outputs, and for regular windows and
             // layer-shell surfaces it avoids sending frame callbacks to invisible surfaces.
-            let current_primary_output = surface_primary_scanout_output(surface, states);
-            if current_primary_output.as_ref() != Some(output) {
-                return None;
+            if !ignore_primary_output.get() {
+                let current_primary_output = surface_primary_scanout_output(surface, states);
+                if current_primary_output.as_ref() != Some(output) {
+                    return None;
+                }
             }
 
             // Next, check the throttling status.
@@ -6003,15 +6187,32 @@ impl Niri {
         };
 
         let frame_callback_time = get_monotonic_time();
+        let is_virtual = crate::backend::VirtualOutputMarker::is_virtual(output);
 
         for mapped in self.layout.windows_for_output_mut(output) {
+            if !monitors_active && !mapped.is_window_cast_target() {
+                continue;
+            }
+            if is_virtual || mapped.is_window_cast_target() {
+                ignore_primary_output.set(true);
+            }
+
             mapped.send_frame(
                 output,
                 frame_callback_time,
                 FRAME_CALLBACK_THROTTLE,
                 should_send,
             );
+
+            ignore_primary_output.set(false);
         }
+
+        // Everything else is never force-redrawn.
+        if !monitors_active {
+            return;
+        }
+
+        ignore_primary_output.set(is_virtual);
 
         for surface in layer_map_for_output(output).layers() {
             surface.send_frame(
@@ -6023,14 +6224,28 @@ impl Niri {
         }
 
         if let Some(surface) = &self.output_state[output].lock_surface {
+            let surface = surface.wl_surface();
             send_frames_surface_tree(
-                surface.wl_surface(),
+                surface,
                 output,
                 frame_callback_time,
                 FRAME_CALLBACK_THROTTLE,
                 should_send,
             );
+
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                let surface = popup.wl_surface();
+                send_frames_surface_tree(
+                    surface,
+                    output,
+                    frame_callback_time,
+                    FRAME_CALLBACK_THROTTLE,
+                    should_send,
+                );
+            }
         }
+
+        ignore_primary_output.set(false);
 
         if let Some(surface) = self.dnd_icon.as_ref().map(|icon| &icon.surface) {
             send_frames_surface_tree(
@@ -6159,10 +6374,19 @@ impl Niri {
             );
         }
 
+        let is_virtual = crate::backend::VirtualOutputMarker::is_virtual(output);
+        let output_selector = |surface: &WlSurface, states: &SurfaceData| {
+            if is_virtual {
+                Some(output.clone())
+            } else {
+                surface_primary_scanout_output(surface, states)
+            }
+        };
+
         for mapped in self.layout.windows_for_output(output) {
             mapped.window.take_presentation_feedback(
                 &mut feedback,
-                surface_primary_scanout_output,
+                output_selector,
                 |surface, _| {
                     surface_presentation_feedback_flags_from_states(
                         surface,
@@ -6174,24 +6398,21 @@ impl Niri {
         }
 
         for surface in layer_map_for_output(output).layers() {
-            surface.take_presentation_feedback(
-                &mut feedback,
-                surface_primary_scanout_output,
-                |surface, _| {
-                    surface_presentation_feedback_flags_from_states(
-                        surface,
-                        None,
-                        render_element_states,
-                    )
-                },
-            );
+            surface.take_presentation_feedback(&mut feedback, output_selector, |surface, _| {
+                surface_presentation_feedback_flags_from_states(
+                    surface,
+                    None,
+                    render_element_states,
+                )
+            });
         }
 
         if let Some(surface) = &self.output_state[output].lock_surface {
+            let surface = surface.wl_surface();
             take_presentation_feedback_surface_tree(
-                surface.wl_surface(),
+                surface,
                 &mut feedback,
-                surface_primary_scanout_output,
+                output_selector,
                 |surface, _| {
                     surface_presentation_feedback_flags_from_states(
                         surface,
@@ -6200,6 +6421,23 @@ impl Niri {
                     )
                 },
             );
+
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                let surface = popup.wl_surface();
+
+                take_presentation_feedback_surface_tree(
+                    surface,
+                    &mut feedback,
+                    output_selector,
+                    |surface, _| {
+                        surface_presentation_feedback_flags_from_states(
+                            surface,
+                            None,
+                            render_element_states,
+                        )
+                    },
+                );
+            }
         }
 
         feedback

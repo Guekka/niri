@@ -15,7 +15,9 @@ use crate::utils::id::IdCounter;
 pub mod tty;
 pub use tty::Tty;
 
+mod libinput_plugins;
 pub mod tty_renderer;
+mod virtual_output;
 
 pub mod winit;
 pub use winit::Winit;
@@ -60,8 +62,8 @@ macro_rules! with_primary_renderer_any {
 ///
 /// `supported` requires the DRM connector to expose the `Colorspace` (with BT2020_RGB) and
 /// `HDR_OUTPUT_METADATA` properties, and the sink's EDID to advertise the PQ EOTF. On backends
-/// without HDR support (winit, headless) the user data entry is absent, which reads as
-/// unsupported.
+/// without HDR support (winit, headless, and virtual outputs) the user data entry is absent, which
+/// reads as unsupported.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OutputHdrCaps {
     pub supported: bool,
@@ -112,6 +114,20 @@ pub enum RenderResult {
 }
 
 pub type IpcOutputMap = HashMap<OutputId, niri_ipc::Output>;
+
+/// Marker inserted into `Output::user_data()` for outputs that are not driven by a real scanout
+/// pipeline (e.g. HEADLESS-* virtual outputs).
+///
+/// Such outputs require special-casing in a few places (notably frame callback delivery), because
+/// they don't participate in the normal GPU pipeline that tracks `surface_primary_scanout_output`.
+#[derive(Debug, Default)]
+pub struct VirtualOutputMarker;
+
+impl VirtualOutputMarker {
+    pub(crate) fn is_virtual(output: &Output) -> bool {
+        output.user_data().get::<Self>().is_some()
+    }
+}
 
 static OUTPUT_ID_COUNTER: IdCounter = IdCounter::new();
 
@@ -190,7 +206,7 @@ impl Backend {
         match self {
             Backend::Tty(tty) => tty.render(niri, output, target_presentation_time),
             Backend::Winit(winit) => winit.render(niri, output),
-            Backend::Headless(headless) => headless.render(niri, output),
+            Backend::Headless(headless) => headless.render(niri, output, target_presentation_time),
         }
     }
 
@@ -262,7 +278,7 @@ impl Backend {
         match self {
             Backend::Tty(tty) => tty.primary_gbm_device(),
             Backend::Winit(winit) => winit.gbm_device(),
-            Backend::Headless(_) => None,
+            Backend::Headless(headless) => headless.gbm_device(),
         }
     }
 
@@ -294,7 +310,7 @@ impl Backend {
         match self {
             Backend::Tty(tty) => tty.on_output_config_changed(niri),
             Backend::Winit(_) => (),
-            Backend::Headless(_) => (),
+            Backend::Headless(headless) => headless.on_output_config_changed(niri),
         }
     }
 
@@ -327,6 +343,36 @@ impl Backend {
             v
         } else {
             panic!("backend is not Headless")
+        }
+    }
+
+    pub fn create_virtual_output(
+        &mut self,
+        niri: &mut Niri,
+        width: Option<u16>,
+        height: Option<u16>,
+        refresh_rate: Option<u32>,
+        name: Option<String>,
+    ) -> Result<String, String> {
+        match self {
+            Backend::Headless(headless) => {
+                headless.create_virtual_output(niri, width, height, refresh_rate, name)
+            }
+            Backend::Tty(tty) => tty.create_virtual_output(niri, width, height, refresh_rate, name),
+            Backend::Winit(_) => {
+                Err("virtual outputs are not supported on the Winit backend".to_string())
+            }
+        }
+    }
+
+    /// Remove a virtual output by name.
+    pub fn remove_virtual_output(&mut self, niri: &mut Niri, name: &str) -> Result<(), String> {
+        match self {
+            Backend::Headless(headless) => headless.remove_virtual_output(niri, name),
+            Backend::Tty(tty) => tty.remove_virtual_output(niri, name),
+            Backend::Winit(_) => {
+                Err("virtual outputs are not supported on the Winit backend".to_string())
+            }
         }
     }
 }
